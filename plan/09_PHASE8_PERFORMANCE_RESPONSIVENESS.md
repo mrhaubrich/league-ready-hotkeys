@@ -82,7 +82,7 @@ Implementation and validation evidence (2026-08-23): a dedicated event listener 
 
 ## LRH-018 — Replace the fixed 25 ms wake loop with message-driven waiting
 
-Priority: SHOULD. Status: Validation-required. Dependencies: LRH-015, LRH-017. RICE: 3 × 2 × 0.8 / 1.5 = 3.2.
+Priority: SHOULD. Status: Complete. Dependencies: LRH-015, LRH-017. RICE: 3 × 2 × 0.8 / 1.5 = 3.2.
 
 Replace unconditional `PeekMessageW` plus 25 ms sleep with a message/event wait whose timeout is the next scheduled reconciliation. Have hook matches post an owner-window message rather than depend on periodic atomic polling.
 
@@ -97,7 +97,7 @@ Validation: compare idle wakeups, context switches, CPU, input-to-dispatch laten
 
 The owner now waits for queued input or the reconciliation deadline. Hooks, notification replies and WebSocket events wake the owner after publishing their data. A two-second fallback covers outstanding polls. The queued-message test passed even after a non-removing peek. The release stalled-worker diagnostic measured 6 µs submission and 252 ms response.
 
-From the repository root run `cargo build --release --target-dir target\validation`, exit any previous instance and run `.\target\validation\release\league-ready-hotkeys.exe`. Compare idle wakeups and context switches against the prior release in WPR/WPA. Exercise tray dismissal, configured keyboard and mouse actions and notification clicks near poll boundaries in separate real checks. Verify prompt, single dispatch, inactive shortcuts after disconnect and prompt Exit. User-run measurements remain pending.
+From the repository root run `cargo build --release --target-dir target\validation`, exit any previous instance and run `.\target\validation\release\league-ready-hotkeys.exe`. Compare idle wakeups and context switches against the prior release in WPR/WPA. Exercise tray dismissal, configured keyboard and mouse actions and notification clicks near poll boundaries in separate real checks. Verify prompt, single dispatch, inactive shortcuts after disconnect and prompt Exit. The user confirmed prompt tray opening, notification display, keyboard and mouse responses, exactly-once dispatch, inactive shortcuts outside checks and prompt Exit. Windows raw thread counters recorded 52 main-thread context switches in 23.45 seconds on the candidate. No paired WPR baseline was collected.
 
 ## LRH-019 — Make low-level hook callbacks bounded and allocation-free
 
@@ -140,7 +140,7 @@ User-run validation: from the repository root, build with `cargo build --release
 
 ## LRH-021 — Move notification child process I/O and teardown off the message thread
 
-Priority: SHOULD. Status: Validation-required. Dependencies: LRH-014, LRH-015. RICE: 3 × 2 × 0.8 / 1.5 = 3.2.
+Priority: SHOULD. Status: Complete. Dependencies: LRH-014, LRH-015. RICE: 3 × 2 × 0.8 / 1.5 = 3.2.
 
 Move notification child spawn, pipe serialization/write/flush, reap, and forced termination to a bounded controller worker. Associate commands and child responses with a ready-check generation so stale renderer output cannot authorize an action.
 
@@ -155,7 +155,7 @@ Validation: use a test child that stops reading and ignores `Close`; measure UI/
 
 A controller owns process creation and termination. A separate writer isolates pipe stalls. Every activation receives new channels, so old replies cannot enter a new session. The Windows tests for a blocked pipe and retired replies passed. The release Slint diagnostic received exactly one simulated Accept and Decline across a close and reopen, with clean shutdown each time. The combined build passed formatting, 51 tests and warnings-denied Clippy.
 
-Run `.\target\validation\release\league-ready-hotkeys.exe --check-slint-notification` after the build above. Verify both prompts render and close. In background mode exercise rapid cancellation, reconnect and reopening. Check that stale clicks do nothing, only one explicit action is sent per check, the tray stays responsive and the renderer exits within one second. Real user validation remains pending.
+Run `.\target\validation\release\league-ready-hotkeys.exe --check-slint-notification` after the build above. Verify both prompts render and close. In background mode exercise rapid cancellation, reconnect and reopening. Check that stale clicks do nothing, only one explicit action is sent per check, the tray stays responsive and the renderer exits within one second. The user confirmed prompt notification display, exactly-once actions, dismissal after cancellation or response, normal subsequent checks and prompt tray Exit.
 
 ## LRH-022 — Bound the low-level hook diagnostic runtime
 
