@@ -42,7 +42,7 @@ struct ReadyCheckPayload {
 }
 
 pub fn parse_ready_check(value: &Value) -> Result<ReadyCheck, ReadyCheckError> {
-    let payload: ReadyCheckPayload = serde_json::from_value(value.clone()).map_err(|error| {
+    let payload: ReadyCheckPayload = ReadyCheckPayload::deserialize(value).map_err(|error| {
         if value.is_object() && error.to_string().contains("playerResponse") {
             ReadyCheckError::InvalidResponse
         } else if value.is_object() && error.to_string().contains("timer") {
@@ -53,20 +53,38 @@ pub fn parse_ready_check(value: &Value) -> Result<ReadyCheck, ReadyCheckError> {
             ReadyCheckError::NotObject
         }
     })?;
-    let response = match payload.player_response.as_str() {
-        "None" => ReadyCheckResponse::None,
-        "Accepted" => ReadyCheckResponse::Accepted,
-        "Declined" => ReadyCheckResponse::Declined,
-        _ => return Err(ReadyCheckError::InvalidResponse),
-    };
-    if !payload.timer.is_finite() || payload.timer < 0.0 {
-        return Err(ReadyCheckError::InvalidTimer);
+    payload.into_ready_check()
+}
+
+impl ReadyCheckPayload {
+    fn into_ready_check(self) -> Result<ReadyCheck, ReadyCheckError> {
+        let response = match self.player_response.as_str() {
+            "None" => ReadyCheckResponse::None,
+            "Accepted" => ReadyCheckResponse::Accepted,
+            "Declined" => ReadyCheckResponse::Declined,
+            _ => return Err(ReadyCheckError::InvalidResponse),
+        };
+        if !self.timer.is_finite() || self.timer < 0.0 {
+            return Err(ReadyCheckError::InvalidTimer);
+        }
+        Ok(ReadyCheck {
+            active: self.state == "InProgress" && response == ReadyCheckResponse::None,
+            response,
+            timer: self.timer,
+        })
     }
-    Ok(ReadyCheck {
-        active: payload.state == "InProgress" && response == ReadyCheckResponse::None,
-        response,
-        timer: payload.timer,
-    })
+}
+
+/// Decode HTTP bodies directly into the typed payload. Invalid contracts are
+/// treated as inactive, while malformed JSON remains a transport error.
+pub(crate) fn parse_ready_check_json(
+    bytes: &[u8],
+) -> Result<Option<ReadyCheck>, serde_json::Error> {
+    match serde_json::from_slice::<ReadyCheckPayload>(bytes) {
+        Ok(payload) => Ok(payload.into_ready_check().ok()),
+        Err(error) if error.is_data() => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 pub fn parse_ready_check_event(event: &Value) -> Result<ReadyCheck, ReadyCheckError> {
@@ -87,6 +105,53 @@ pub fn parse_ready_check_event(event: &Value) -> Result<ReadyCheck, ReadyCheckEr
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    #[ignore = "manual sanitized parsing benchmark"]
+    fn benchmark_sanitized_payloads() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let value = json!({"state":"InProgress","playerResponse":"None","timer":3.0,
+            "extra":{"items":[1,2,3],"label":"fixture"}});
+        let iterations = 100_000;
+        let start = Instant::now();
+        for _ in 0..iterations {
+            let payload: ReadyCheckPayload =
+                serde_json::from_value(black_box(&value).clone()).unwrap();
+            black_box(payload);
+        }
+        let cloned = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..iterations {
+            let payload = ReadyCheckPayload::deserialize(black_box(&value)).unwrap();
+            black_box(payload);
+        }
+        let borrowed = start.elapsed();
+        println!("{iterations} sanitized payloads: cloned={cloned:?} borrowed={borrowed:?}");
+    }
+
+    #[test]
+    fn typed_http_payload_preserves_contract_behavior() {
+        let valid = br#"{"state":"InProgress","playerResponse":"None","timer":3.0,"extra":true}"#;
+        let value: Value = serde_json::from_slice(valid).unwrap();
+        assert_eq!(
+            parse_ready_check_json(valid).unwrap(),
+            parse_ready_check(&value).ok()
+        );
+        assert_eq!(
+            parse_ready_check_json(br#"{"state":"InProgress"}"#).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_ready_check_json(
+                br#"{"state":"InProgress","playerResponse":"Unknown","timer":1}"#
+            )
+            .unwrap(),
+            None
+        );
+        assert!(parse_ready_check_json(b"{").is_err());
+    }
 
     #[test]
     fn only_unanswered_in_progress_is_active() {

@@ -1,8 +1,6 @@
 #![cfg(windows)]
 
-use super::{
-    discover_lockfile, parse_lockfile, parse_ready_check, transport::LcuClient, ReadyCheck,
-};
+use super::{discover_lockfile, parse_lockfile, transport::LcuClient, ReadyCheck};
 use crate::app::HotkeyAction;
 use crate::reconnect::ReconnectPolicy;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,7 +73,7 @@ impl WorkerTransport for LiveTransport {
         let client = self.client(runtime)?;
         let result = runtime.block_on(client.ready_check());
         match result {
-            Ok(payload) => payload.and_then(|payload| parse_ready_check(&payload).ok()),
+            Ok(ready) => ready,
             Err(_) => {
                 self.cache = None;
                 None
@@ -145,8 +143,11 @@ pub struct LcuWorker {
 
 impl LcuWorker {
     pub fn spawn(notify: impl Fn() + Send + Sync + 'static) -> Self {
-        let mut worker = Self::spawn_with_transport(LiveTransport::default(), notify);
-        worker.start_event_listener();
+        let notify = Arc::new(notify);
+        let poll_notify = notify.clone();
+        let mut worker =
+            Self::spawn_with_transport(LiveTransport::default(), move || poll_notify());
+        worker.start_event_listener(move || notify());
         worker
     }
 
@@ -181,12 +182,12 @@ impl LcuWorker {
         }
     }
 
-    fn start_event_listener(&mut self) {
+    fn start_event_listener(&mut self, notify: impl Fn() + Send + 'static) {
         let stopping = Arc::clone(&self.stopping);
         let events = self.event_tx.clone();
         let thread = thread::Builder::new()
             .name("lcu-events".to_owned())
-            .spawn(move || run_event_listener(events, stopping))
+            .spawn(move || run_event_listener(events, stopping, notify))
             .expect("spawn LCU event listener");
         self.event_thread = Some(thread);
     }
@@ -261,7 +262,11 @@ fn run_worker(
     }
 }
 
-fn run_event_listener(events: mpsc::Sender<WorkerEvent>, stopping: Arc<AtomicBool>) {
+fn run_event_listener(
+    events: mpsc::Sender<WorkerEvent>,
+    stopping: Arc<AtomicBool>,
+    notify: impl Fn(),
+) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -292,6 +297,7 @@ fn run_event_listener(events: mpsc::Sender<WorkerEvent>, stopping: Arc<AtomicBoo
                 if events.send(WorkerEvent::ReadyCheckEvent { ready }).is_err() {
                     break;
                 }
+                notify();
             }
             Ok(Err(_)) | Err(_) => {
                 failures = failures.saturating_add(1);
@@ -595,7 +601,7 @@ mod tests {
     fn event_listener_exits_without_connecting_when_stopped() {
         let stopping = Arc::new(AtomicBool::new(true));
         let (events, received) = mpsc::channel();
-        run_event_listener(events, Arc::clone(&stopping));
+        run_event_listener(events, Arc::clone(&stopping), || {});
         assert!(received.try_recv().is_err());
     }
 

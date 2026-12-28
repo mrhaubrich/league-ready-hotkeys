@@ -205,14 +205,17 @@ fn main() {
         }
         let ready = client.ready_check().await.map_err(|error| error.to_string())?;
         if let Some(action) = action {
-            let payload = ready.ok_or_else(|| "no active ready check".to_owned())?;
-            let state = league_ready_hotkeys::lcu::parse_ready_check(&payload).map_err(|error| error.to_string())?;
+            let state = ready.ok_or_else(|| "no active ready check".to_owned())?;
             if !state.active { return Err("ready check is not active or already answered".to_owned()); }
             match action { "accept" => client.accept().await, "decline" => client.decline().await, _ => unreachable!() }
                 .map_err(|error| error.to_string())?;
             return Ok(Some(serde_json::json!({"action": action, "sent": true})));
         }
-        Ok(ready)
+        Ok(ready.map(|state| serde_json::json!({
+            "active": state.active,
+            "response": format!("{:?}", state.response),
+            "timer": state.timer
+        })))
     });
     match result {
         Ok(Some(payload)) if action.is_some() => {
@@ -225,6 +228,47 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+#[cfg(windows)]
+fn wait_for_background_message(timeout: std::time::Duration) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MsgWaitForMultipleObjectsEx, MWMO_INPUTAVAILABLE, QS_ALLINPUT,
+    };
+    let millis = timeout
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .min(u32::MAX as u128 - 1) as u32;
+    // INPUTAVAILABLE also observes messages seen by a previous queue probe.
+    let result =
+        unsafe { MsgWaitForMultipleObjectsEx(None, millis, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+    result != windows::Win32::Foundation::WAIT_FAILED
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn queued_message_wakes_even_after_peek() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        PeekMessageW, PostThreadMessageW, MSG, PM_NOREMOVE, PM_REMOVE, WM_APP,
+    };
+    let mut msg = MSG::default();
+    unsafe {
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        PostThreadMessageW(
+            windows::Win32::System::Threading::GetCurrentThreadId(),
+            WM_APP + 80,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(PeekMessageW(&mut msg, None, WM_APP + 80, WM_APP + 80, PM_NOREMOVE).as_bool());
+    }
+    let start = std::time::Instant::now();
+    assert!(wait_for_background_message(std::time::Duration::from_secs(
+        2
+    )));
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    assert!(unsafe { PeekMessageW(&mut msg, None, WM_APP + 80, WM_APP + 80, PM_REMOVE) }.as_bool());
 }
 
 #[cfg(windows)]
@@ -289,7 +333,9 @@ fn run_background() {
         std::process::exit(1);
     });
     let mut settings_window: Option<league_ready_hotkeys::windows::settings::HotkeySettings> = None;
+    let mut menu_session: Option<league_ready_hotkeys::windows::tray::MenuSession> = None;
     const LCU_WORKER_MESSAGE: u32 = WM_APP + 5;
+    league_ready_hotkeys::windows::input_hooks::set_wake_owner(owner);
     let owner_address = owner.0 as usize;
     let mut worker = league_ready_hotkeys::lcu::background::LcuWorker::spawn(move || {
         let owner = HWND(owner_address as *mut std::ffi::c_void);
@@ -313,21 +359,25 @@ fn run_background() {
         while unsafe { PeekMessageW(&mut message, HWND(std::ptr::null_mut()), 0, 0, PM_REMOVE) }
             .as_bool()
         {
-            if message.message == WM_APP + 1 && message.lParam.0 as u32 == WM_RBUTTONUP {
+            if message.message == WM_APP + 1
+                && message.lParam.0 as u32 == WM_RBUTTONUP
+                && menu_session.is_none()
+            {
                 let startup_enabled =
                     league_ready_hotkeys::windows::startup::is_enabled().unwrap_or(false);
-                let command = tray.show_menu(
+                menu_session = league_ready_hotkeys::windows::tray::MenuSession::open(
+                    owner,
                     startup_enabled,
                     league_ready_hotkeys::windows::startup::notifications_enabled().unwrap_or(true),
                 );
-                if command == league_ready_hotkeys::windows::tray::MENU_EXIT
-                    || TRAY_EXIT_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel)
-                {
+            }
+            if message.message == league_ready_hotkeys::windows::tray::MENU_RESULT {
+                drop(menu_session.take());
+                let command = message.wParam.0 as u32;
+                if command == league_ready_hotkeys::windows::tray::MENU_EXIT {
                     break 'background;
                 }
-                if command == league_ready_hotkeys::windows::tray::MENU_STARTUP
-                    || STARTUP_TOGGLE_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel)
-                {
+                if command == league_ready_hotkeys::windows::tray::MENU_STARTUP {
                     if let Ok(enabled) = league_ready_hotkeys::windows::startup::is_enabled() {
                         let executable = std::env::current_exe().expect("current executable path");
                         let _ = league_ready_hotkeys::windows::startup::set_enabled(
@@ -535,8 +585,18 @@ fn run_background() {
                 );
             }
         }
-        std::thread::sleep(Duration::from_millis(25));
+        // While a poll is outstanding the previous deadline can already be
+        // past. Its completion posts a message; bound recovery if posting fails.
+        let timeout = if poll_in_flight {
+            Duration::from_secs(2)
+        } else {
+            next_poll.saturating_duration_since(Instant::now())
+        };
+        if !wait_for_background_message(timeout) {
+            break 'background;
+        }
     }
+    drop(menu_session);
     set_ready_controls(
         false,
         &mut active,
@@ -547,6 +607,8 @@ fn run_background() {
     );
     action_gate.update_ready_check(false);
     tray.remove();
+    league_ready_hotkeys::windows::input_hooks::set_wake_owner(HWND::default());
+    drop(notification);
     worker.shutdown();
     unsafe {
         let _ = DestroyWindow(owner);
@@ -697,12 +759,8 @@ fn run_notification_diagnostic() {
             std::thread::sleep(Duration::from_millis(25));
         };
         notification.set_active(false);
-        if notification.is_running() {
-            eprintln!("notification child did not stop after {expected:?}");
-            std::process::exit(1);
-        }
         if notification
-            .last_stop_duration()
+            .wait_for_diagnostic_stop()
             .is_none_or(|duration| duration > Duration::from_secs(1))
         {
             eprintln!("notification child exceeded the one-second shutdown bound");
@@ -992,14 +1050,6 @@ fn run_tray_diagnostic() {
 }
 
 #[cfg(windows)]
-static TRAY_EXIT_REQUESTED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(windows)]
-static STARTUP_TOGGLE_REQUESTED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(windows)]
 unsafe extern "system" fn tray_wnd_proc(
     hwnd: windows::Win32::Foundation::HWND,
     message: u32,
@@ -1013,16 +1063,6 @@ unsafe extern "system" fn tray_wnd_proc(
             wparam,
             lparam,
         );
-    } else if message == windows::Win32::UI::WindowsAndMessaging::WM_COMMAND {
-        match (wparam.0 & 0xffff) as u32 {
-            league_ready_hotkeys::windows::tray::MENU_EXIT => {
-                TRAY_EXIT_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
-            }
-            league_ready_hotkeys::windows::tray::MENU_STARTUP => {
-                STARTUP_TOGGLE_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
-            }
-            _ => {}
-        }
     }
     windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, message, wparam, lparam)
 }

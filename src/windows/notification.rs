@@ -6,10 +6,10 @@ use serde::{Deserialize, Serialize};
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::Cell;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{Error, Result};
 use windows::Win32::Foundation::{E_FAIL, HWND, RECT};
@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const READY_CHECK_DURATION_SECS: f32 = 12.0;
 const IPC_CAPACITY: usize = 8;
-const CHILD_EXIT_TIMEOUT: Duration = Duration::from_millis(900);
+const CHILD_EXIT_TIMEOUT: Duration = Duration::from_millis(700);
 const WIDTH: i32 = 430;
 const HEIGHT: i32 = 238;
 
@@ -174,33 +174,77 @@ impl LifecycleState {
     }
 }
 
+// Channel endpoints are unique to a generation. Closing the session drops
+// its reply receiver immediately, even if its child is still being reaped.
 struct NotificationChild {
-    process: Child,
-    stdin: ChildStdin,
+    commands: mpsc::SyncSender<ParentCommand>,
     messages: Receiver<ChildMessage>,
 }
-
 impl NotificationChild {
-    fn send(&mut self, command: &ParentCommand) -> std::io::Result<()> {
-        serde_json::to_writer(&mut self.stdin, command)?;
-        self.stdin.write_all(b"\n")?;
-        self.stdin.flush()
+    fn send(
+        &self,
+        command: &ParentCommand,
+    ) -> std::result::Result<(), mpsc::TrySendError<ParentCommand>> {
+        self.commands.try_send(command.clone())
     }
-
-    fn terminate(mut self) -> Duration {
-        let started = Instant::now();
-        let _ = self.send(&ParentCommand::Close);
-        let deadline = Instant::now() + CHILD_EXIT_TIMEOUT;
-        while Instant::now() < deadline {
-            if self.process.try_wait().ok().flatten().is_some() {
-                return started.elapsed();
-            }
-            std::thread::sleep(Duration::from_millis(10));
+}
+struct Launch {
+    commands: Receiver<ParentCommand>,
+    replies: mpsc::SyncSender<ChildMessage>,
+}
+fn session() -> (NotificationChild, Launch) {
+    let (tx, commands) = mpsc::sync_channel(IPC_CAPACITY);
+    let (replies, messages) = mpsc::sync_channel(IPC_CAPACITY);
+    (
+        NotificationChild {
+            commands: tx,
+            messages,
+        },
+        Launch { commands, replies },
+    )
+}
+enum Request {
+    Open(Launch),
+    Stop(mpsc::Sender<()>),
+}
+type Mailbox = Arc<Mutex<Option<Request>>>;
+fn control(mailbox: Mailbox, rx: Receiver<()>, address: usize) {
+    let mut child = None;
+    while rx.recv().is_ok() {
+        if let Some(old) = child.take() {
+            terminate(old);
         }
-        let _ = self.process.kill();
-        let _ = self.process.wait();
-        started.elapsed()
+        // Coalesce replacements during teardown without holding a lock over I/O.
+        let request = {
+            let mut slot = mailbox.lock().unwrap();
+            while rx.try_recv().is_ok() {}
+            slot.take()
+        };
+        match request {
+            Some(Request::Open(launch)) => match spawn_child(launch, address) {
+                Ok(process) => child = Some(process),
+                Err(error) => eprintln!("notification launch failed: {error}"),
+            },
+            Some(Request::Stop(done)) => {
+                let _ = done.send(());
+            }
+            None => {}
+        }
     }
+    if let Some(old) = child {
+        terminate(old);
+    }
+}
+fn terminate(mut process: Child) {
+    let deadline = Instant::now() + CHILD_EXIT_TIMEOUT;
+    while Instant::now() < deadline {
+        if matches!(process.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = process.kill();
+    let _ = process.wait();
 }
 
 struct ControllerState {
@@ -209,23 +253,37 @@ struct ControllerState {
     elapsed: f32,
     accept: Vec<String>,
     decline: Vec<String>,
-    last_stop_duration: Option<Duration>,
+    stop: Option<(Instant, Receiver<()>)>,
 }
 
 pub struct ReadyCheckNotification {
     state: Mutex<ControllerState>,
+    mailbox: Mailbox,
+    wake: Option<mpsc::SyncSender<()>>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ReadyCheckNotification {
     pub fn new(_owner: HWND, accept: &ShortcutBinding, decline: &ShortcutBinding) -> Result<Self> {
+        let mailbox = Mailbox::default();
+        let pending = mailbox.clone();
+        let (wake, rx) = mpsc::sync_channel(1);
+        let address = _owner.0 as usize;
+        let worker = std::thread::Builder::new()
+            .name("notification-controller".into())
+            .spawn(move || control(pending, rx, address))
+            .map_err(|e| Error::new(E_FAIL, e.to_string()))?;
         Ok(Self {
+            mailbox,
+            wake: Some(wake),
+            worker: Some(worker),
             state: Mutex::new(ControllerState {
                 child: None,
                 lifecycle: LifecycleState::default(),
                 elapsed: 0.0,
                 accept: binding_keycaps(accept),
                 decline: binding_keycaps(decline),
-                last_stop_duration: None,
+                stop: None,
             }),
         })
     }
@@ -238,28 +296,23 @@ impl ReadyCheckNotification {
             if !state.lifecycle.start() {
                 return;
             }
-            state.last_stop_duration = None;
-            match spawn_child() {
-                Ok(mut child) => {
-                    let update = current_update(&state);
-                    if child.send(&update).is_ok() {
-                        state.child = Some(child);
-                    } else {
-                        state.last_stop_duration = Some(child.terminate());
-                        state.lifecycle.stop();
-                    }
-                }
-                Err(error) => {
-                    eprintln!("could not start Slint notification child: {error}");
-                    state.lifecycle.stop();
-                }
-            }
-        } else {
+            state.stop = None;
+            let (child, launch) = session();
+            let _ = child.send(&current_update(&state));
+            state.child = Some(child);
+            self.request(Request::Open(launch));
+        } else if state.lifecycle.running {
             state.lifecycle.stop();
-            if let Some(child) = state.child.take() {
-                state.last_stop_duration = Some(child.terminate());
-            }
+            state.child = None;
+            let (tx, rx) = mpsc::channel();
+            state.stop = Some((Instant::now(), rx));
+            self.request(Request::Stop(tx));
         }
+    }
+    fn request(&self, request: Request) {
+        let mut slot = self.mailbox.lock().unwrap();
+        *slot = Some(request);
+        let _ = self.wake.as_ref().unwrap().try_send(());
     }
 
     pub fn set_timer(&self, elapsed: f32) {
@@ -315,28 +368,18 @@ impl ReadyCheckNotification {
         }
     }
 
-    pub fn is_running(&self) -> bool {
-        self.state
-            .lock()
-            .map(|state| state.lifecycle.running)
-            .unwrap_or(false)
-    }
-
-    pub fn last_stop_duration(&self) -> Option<Duration> {
-        self.state
-            .lock()
-            .ok()
-            .and_then(|state| state.last_stop_duration)
+    pub fn wait_for_diagnostic_stop(&self) -> Option<Duration> {
+        let (start, rx) = self.state.lock().ok()?.stop.take()?;
+        rx.recv_timeout(Duration::from_secs(1)).ok()?;
+        Some(start.elapsed())
     }
 }
-
 impl Drop for ReadyCheckNotification {
     fn drop(&mut self) {
-        if let Ok(state) = self.state.get_mut() {
-            state.lifecycle.stop();
-            if let Some(child) = state.child.take() {
-                state.last_stop_duration = Some(child.terminate());
-            }
+        self.set_active(false);
+        self.wake.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
@@ -349,7 +392,7 @@ fn current_update(state: &ControllerState) -> ParentCommand {
     }
 }
 
-fn spawn_child() -> std::io::Result<NotificationChild> {
+fn spawn_child(launch: Launch, address: usize) -> std::io::Result<Child> {
     use std::os::windows::process::CommandExt;
 
     let mut process = Command::new(std::env::current_exe()?)
@@ -367,22 +410,40 @@ fn spawn_child() -> std::io::Result<NotificationChild> {
         .stdout
         .take()
         .ok_or_else(|| std::io::Error::other("notification child stdout unavailable"))?;
-    let (sender, messages) = mpsc::sync_channel(IPC_CAPACITY);
+    // Keep the kill handle independent of blocked writes.
+    std::thread::spawn(move || {
+        let mut stdin = stdin;
+        for command in launch
+            .commands
+            .into_iter()
+            .chain(std::iter::once(ParentCommand::Close))
+        {
+            if serde_json::to_writer(&mut stdin, &command).is_err()
+                || stdin.write_all(b"\n").and_then(|_| stdin.flush()).is_err()
+            {
+                break;
+            }
+        }
+    });
     std::thread::spawn(move || {
         for line in BufReader::new(stdout)
             .lines()
             .map_while(std::result::Result::ok)
         {
             if let Ok(message) = serde_json::from_str::<ChildMessage>(&line) {
-                let _ = sender.try_send(message);
+                if launch.replies.try_send(message).is_err() {
+                    break;
+                }
+                if address != 0 {
+                    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+                    unsafe {
+                        let _ = PostMessageW(HWND(address as *mut _), WM_APP + 9, None, None);
+                    }
+                }
             }
         }
     });
-    Ok(NotificationChild {
-        process,
-        stdin,
-        messages,
-    })
+    Ok(process)
 }
 
 pub fn run_child_process() -> Result<()> {
@@ -629,6 +690,44 @@ mod tests {
         assert_eq!(clamp_elapsed(5.5), 5.5);
         assert_eq!(clamp_elapsed(99.0), 12.0);
         assert_eq!(clamp_elapsed(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn retired_generation_cannot_deliver_actions() {
+        let (old, stale) = session();
+        drop(old);
+        let (new, _current) = session();
+        assert!(stale
+            .replies
+            .try_send(ChildMessage::Action {
+                action: ActionName::Accept
+            })
+            .is_err());
+        assert!(new.messages.try_recv().is_err());
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture for blocked_writer_is_reaped"]
+    fn unresponsive_renderer_fixture() {
+        std::thread::sleep(Duration::from_secs(10));
+    }
+
+    #[test]
+    fn blocked_writer_is_reaped() {
+        let mut process = Command::new(std::env::current_exe().unwrap())
+            .args(["unresponsive_renderer_fixture", "--ignored"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut pipe = process.stdin.take().unwrap();
+        let writer = std::thread::spawn(move || pipe.write_all(&vec![0; 1024 * 1024]));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!writer.is_finished());
+        let start = Instant::now();
+        terminate(process);
+        assert!(writer.join().unwrap().is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

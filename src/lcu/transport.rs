@@ -2,6 +2,7 @@
 
 use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, StatusCode};
+use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
 use thiserror::Error;
@@ -11,11 +12,20 @@ use tokio_tungstenite::{
     Connector,
 };
 
-use super::{parse_ready_check_event, LcuCredentials, ReadyCheck, ACCEPT, DECLINE, READY_CHECK};
+use super::{
+    parse_ready_check, ready_check::parse_ready_check_json, LcuCredentials, ReadyCheck, ACCEPT,
+    DECLINE, READY_CHECK,
+};
 use crate::reconnect::ReconnectPolicy;
 
 pub const LCU_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 pub const LCU_REQUEST_TIMEOUT: Duration = Duration::from_millis(1500);
+
+#[derive(Deserialize)]
+struct EventPayload {
+    uri: String,
+    data: Value,
+}
 
 #[derive(Debug, Error)]
 pub enum TransportError {
@@ -54,7 +64,7 @@ impl LcuClient {
         })
     }
 
-    pub async fn ready_check(&self) -> Result<Option<Value>, TransportError> {
+    pub async fn ready_check(&self) -> Result<Option<ReadyCheck>, TransportError> {
         let response = self
             .client
             .get(format!("{}{}", self.base_url, READY_CHECK))
@@ -68,11 +78,9 @@ impl LcuClient {
         let response = response
             .error_for_status()
             .map_err(TransportError::Request)?;
-        response
-            .json()
-            .await
-            .map(Some)
-            .map_err(TransportError::Request)
+        let body = response.bytes().await.map_err(TransportError::Request)?;
+        parse_ready_check_json(&body)
+            .map_err(|_| TransportError::Event("invalid HTTP JSON".to_owned()))
     }
 
     pub async fn accept(&self) -> Result<(), TransportError> {
@@ -119,14 +127,16 @@ impl LcuClient {
         while let Some(message) = socket.next().await {
             let message = message.map_err(|error| TransportError::WebSocket(Box::new(error)))?;
             if let Message::Text(text) = message {
-                let Ok(event) = serde_json::from_str::<Value>(&text) else {
+                let Ok((_, _, payload)) = serde_json::from_str::<(
+                    serde::de::IgnoredAny,
+                    serde::de::IgnoredAny,
+                    EventPayload,
+                )>(&text) else {
                     continue;
                 };
-                if let Some(payload) = event.get(2) {
-                    if payload.get("uri").and_then(Value::as_str) == Some(READY_CHECK) {
-                        return parse_ready_check_event(payload)
-                            .map_err(|error| TransportError::Event(error.to_string()));
-                    }
+                if payload.uri == READY_CHECK {
+                    return parse_ready_check(&payload.data)
+                        .map_err(|error| TransportError::Event(error.to_string()));
                 }
             }
         }
@@ -166,5 +176,51 @@ impl LcuClient {
             .error_for_status()
             .map(|_| ())
             .map_err(TransportError::Request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_envelope_tolerates_extra_payload_fields() {
+        let text = r#"[8,"OnJsonApiEvent",{"uri":"/lol-matchmaking/v1/ready-check","data":{"state":"InProgress","playerResponse":"None","timer":2.0},"extra":true}]"#;
+        let (_, _, payload) =
+            serde_json::from_str::<(serde::de::IgnoredAny, serde::de::IgnoredAny, EventPayload)>(
+                text,
+            )
+            .unwrap();
+        assert_eq!(payload.uri, READY_CHECK);
+        assert!(parse_ready_check(&payload.data).unwrap().active);
+    }
+
+    #[test]
+    #[ignore = "manual sanitized event benchmark"]
+    fn benchmark_sanitized_event_envelopes() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let text = r#"[8,"OnJsonApiEvent",{"uri":"/lol-matchmaking/v1/ready-check","data":{"state":"InProgress","playerResponse":"None","timer":2.0},"eventType":"Update"}]"#;
+        let start = Instant::now();
+        for _ in 0..100_000 {
+            let value: Value = serde_json::from_str(black_box(text)).unwrap();
+            black_box(super::super::parse_ready_check_event(&value[2]).unwrap());
+        }
+        let original = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..100_000 {
+            let (_, _, payload) = serde_json::from_str::<(
+                serde::de::IgnoredAny,
+                serde::de::IgnoredAny,
+                EventPayload,
+            )>(black_box(text))
+            .unwrap();
+            black_box(parse_ready_check(&payload.data).unwrap());
+        }
+        println!(
+            "100000 sanitized events: original={original:?} typed={:?}",
+            start.elapsed()
+        );
     }
 }

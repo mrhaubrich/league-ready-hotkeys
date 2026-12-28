@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK,
-    KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
+    CallNextHookEx, DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, SetWindowsHookExW,
+    UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT, MWMO_INPUTAVAILABLE, PM_REMOVE,
+    QS_ALLINPUT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
 };
 
 const CTRL_MASK: u8 = 1 << 0;
@@ -23,6 +24,13 @@ const MOUSE_BINDING: u32 = 1 << 31;
 
 static ACCEPT_BINDING: AtomicU32 = AtomicU32::new(0);
 static DECLINE_BINDING: AtomicU32 = AtomicU32::new(0);
+thread_local! {
+    // Low-level callbacks run on the thread that installed the hooks.
+    static WAKE_OWNER: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+}
+pub fn set_wake_owner(owner: windows::Win32::Foundation::HWND) {
+    WAKE_OWNER.set(owner.0 as usize);
+}
 static ACTION: AtomicU32 = AtomicU32::new(0);
 static TIMING_ENABLED: AtomicBool = AtomicBool::new(false);
 static CALLBACK_BUCKETS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
@@ -157,7 +165,23 @@ fn queue_action(action: HotkeyAction) {
         HotkeyAction::Accept => 1,
         HotkeyAction::Decline => 2,
     };
-    let _ = ACTION.compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire);
+    if ACTION
+        .compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        let address = WAKE_OWNER.get();
+        if address != 0 {
+            use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+            unsafe {
+                let _ = PostMessageW(
+                    windows::Win32::Foundation::HWND(address as *mut _),
+                    WM_APP + 8,
+                    None,
+                    None,
+                );
+            }
+        }
+    }
 }
 
 pub fn take_action() -> Option<HotkeyAction> {
@@ -259,17 +283,20 @@ pub fn run_diagnostic() {
         compiled.needs_mouse()
     );
     let deadline = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < deadline {
+    'diagnostic: while Instant::now() < deadline {
         let mut message = windows::Win32::UI::WindowsAndMessaging::MSG::default();
-        unsafe {
-            while GetMessageW(&mut message, None, 0, 0).as_bool() {
-                DispatchMessageW(&message);
-                if Instant::now() >= deadline {
-                    break;
-                }
+        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if message.message == WM_QUIT || Instant::now() >= deadline {
+                break 'diagnostic;
             }
+            unsafe { DispatchMessageW(&message) };
         }
-        std::thread::sleep(Duration::from_millis(10));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let millis = remaining
+            .as_millis()
+            .saturating_add(1)
+            .min(u32::MAX as u128) as u32;
+        unsafe { MsgWaitForMultipleObjectsEx(None, millis, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
     }
     uninstall();
     TIMING_ENABLED.store(false, Ordering::Release);

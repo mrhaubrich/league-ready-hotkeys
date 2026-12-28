@@ -82,7 +82,7 @@ Implementation and validation evidence (2026-08-23): a dedicated event listener 
 
 ## LRH-018 — Replace the fixed 25 ms wake loop with message-driven waiting
 
-Priority: SHOULD. Status: Planned. Dependencies: LRH-015, LRH-017. RICE: 3 × 2 × 0.8 / 1.5 = 3.2.
+Priority: SHOULD. Status: Validation-required. Dependencies: LRH-015, LRH-017. RICE: 3 × 2 × 0.8 / 1.5 = 3.2.
 
 Replace unconditional `PeekMessageW` plus 25 ms sleep with a message/event wait whose timeout is the next scheduled reconciliation. Have hook matches post an owner-window message rather than depend on periodic atomic polling.
 
@@ -94,6 +94,10 @@ Acceptance:
 - Action gating and cleanup behavior remain unchanged.
 
 Validation: compare idle wakeups, context switches, CPU, input-to-dispatch latency, and Exit latency with WPR; stress actions at wait boundaries and verify no loss or duplication.
+
+The owner now waits for queued input or the reconciliation deadline. Hooks, notification replies and WebSocket events wake the owner after publishing their data. A two-second fallback covers outstanding polls. The queued-message test passed even after a non-removing peek. The release stalled-worker diagnostic measured 6 µs submission and 252 ms response.
+
+From the repository root run `cargo build --release --target-dir target\validation`, exit any previous instance and run `.\target\validation\release\league-ready-hotkeys.exe`. Compare idle wakeups and context switches against the prior release in WPR/WPA. Exercise tray dismissal, configured keyboard and mouse actions and notification clicks near poll boundaries in separate real checks. Verify prompt, single dispatch, inactive shortcuts after disconnect and prompt Exit. User-run measurements remain pending.
 
 ## LRH-019 — Make low-level hook callbacks bounded and allocation-free
 
@@ -118,7 +122,7 @@ Validation evidence (2026-08-23): after the automated evidence above, the user r
 
 ## LRH-020 — Keep ready-check monitoring alive during tray menus
 
-Priority: MUST. Status: Planned. Dependencies: LRH-015, LRH-017. RICE: 5 × 3 × 0.8 / 1 = 12.0.
+Priority: MUST. Status: Complete. Dependencies: LRH-015, LRH-017. RICE: 5 × 3 × 0.8 / 1 = 12.0.
 
 Ensure the synchronous `TrackPopupMenu` interaction cannot pause LCU discovery, event monitoring, reconciliation, or cleanup. Reuse the worker/message architecture rather than replacing the native tray menu.
 
@@ -130,9 +134,13 @@ Acceptance:
 
 Validation: hold the menu open for at least 15 seconds across ready-check activation, cancellation, and League disconnect; verify state convergence, one notification/hook lifecycle, and prompt Exit.
 
+Implementation and evidence: the native menu runs on a dedicated message thread and posts its result to the owner. The interactive `menu_does_not_block_owner_messages` test passed, as did the 48-test suite, warnings-denied Clippy, and isolated release build. The interactive test checks owner-message delivery but does not establish menu visibility. The user confirmed the real 15-second menu scenario passed.
+
+User-run validation: from the repository root, build with `cargo build --release --target-dir target\validation`. Exit the existing utility from its tray menu, then run `.\target\validation\release\league-ready-hotkeys.exe`. Hold the native tray menu open for at least 15 seconds across a ready-check transition, cancellation, and client disconnect. Check dismissal and Exit, and verify no duplicate notification or automatic action.
+
 ## LRH-021 — Move notification child process I/O and teardown off the message thread
 
-Priority: SHOULD. Status: Planned. Dependencies: LRH-014, LRH-015. RICE: 3 × 2 × 0.8 / 1.5 = 3.2.
+Priority: SHOULD. Status: Validation-required. Dependencies: LRH-014, LRH-015. RICE: 3 × 2 × 0.8 / 1.5 = 3.2.
 
 Move notification child spawn, pipe serialization/write/flush, reap, and forced termination to a bounded controller worker. Associate commands and child responses with a ready-check generation so stale renderer output cannot authorize an action.
 
@@ -145,9 +153,13 @@ Acceptance:
 
 Validation: use a test child that stops reading and ignores `Close`; measure UI/Exit latency, forced cleanup, rapid reopen/close cycles, stale-response rejection, and exactly-once actions.
 
+A controller owns process creation and termination. A separate writer isolates pipe stalls. Every activation receives new channels, so old replies cannot enter a new session. The Windows tests for a blocked pipe and retired replies passed. The release Slint diagnostic received exactly one simulated Accept and Decline across a close and reopen, with clean shutdown each time. The combined build passed formatting, 51 tests and warnings-denied Clippy.
+
+Run `.\target\validation\release\league-ready-hotkeys.exe --check-slint-notification` after the build above. Verify both prompts render and close. In background mode exercise rapid cancellation, reconnect and reopening. Check that stale clicks do nothing, only one explicit action is sent per check, the tray stays responsive and the renderer exits within one second. Real user validation remains pending.
+
 ## LRH-022 — Bound the low-level hook diagnostic runtime
 
-Priority: COULD. Status: Planned. Dependencies: LRH-019. RICE: 1 × 1 × 1.0 / 0.5 = 2.0.
+Priority: COULD. Status: Complete. Dependencies: LRH-019. RICE: 1 × 1 × 1.0 / 0.5 = 2.0.
 
 Replace the diagnostic's indefinitely blocking `GetMessageW` wait with a timer or timed message wait that observes the documented deadline without user input.
 
@@ -159,9 +171,15 @@ Acceptance:
 
 Validation: run the diagnostic without input past its deadline, repeat with keyboard/mouse input, and inspect hook/process cleanup.
 
+Implementation and evidence: the diagnostic uses a deadline-aware message wait and uninstalls hooks on exit. The isolated release diagnostic exited after 30,310 ms without input. Keyboard and mouse binding tests passed, and the user confirmed physical mouse-input validation passed.
+
+The user subsequently ran the release keyboard diagnostic. It reported `keyboard=true mouse=false`, completed its 30-second window, and recorded 71 callbacks in the under-1-us bucket. The output does not report which bindings matched. LRH-022 was independently verified in Salem.
+
+User-run validation: exit the background utility, then run `.\target\validation\release\league-ready-hotkeys.exe --check-input-hook` after the release build described above. Let it finish without input, then repeat with keyboard and mouse inputs using the corresponding configured bindings. Confirm it exits after 30 seconds and no hook remains active.
+
 ## LRH-023 — Remove unnecessary ready-check JSON copies
 
-Priority: COULD. Status: Planned. Dependencies: LRH-016, LRH-017. RICE: 1 × 0.5 × 0.8 / 0.5 = 0.8.
+Priority: COULD. Status: Complete. Dependencies: LRH-016, LRH-017. RICE: 1 × 0.5 × 0.8 / 0.5 = 0.8.
 
 Deserialize HTTP responses directly into the typed ready-check model and use a minimal typed WebSocket envelope, provided benchmarks show a measurable allocation or CPU reduction.
 
@@ -173,9 +191,15 @@ Acceptance:
 
 Validation: benchmark sanitized HTTP/event payloads and allocation counts before implementation; retain the existing implementation if the result is immaterial; rerun contract and reconnect tests after any change.
 
+Implementation and evidence: HTTP bodies now deserialize into the typed model, and the WebSocket envelope avoids cloning the full JSON tree. Debug benchmarks for 100,000 sanitized payloads measured 377 ms cloned and 139 ms borrowed. The event benchmark measured 1,050 ms original and 800 ms typed. Contract tests and the live LCU cache diagnostic passed. The user confirmed reconnect validation was good.
+
+Supplemental allocation audit: an isolated release harness in `target\salem-allocation-audit` reconstructed the prior parsing path and compared it with the typed path using a counting allocator. For 10,000 parses, HTTP used 240,000 versus 30,000 allocations/reallocations and events used 200,000 versus 90,000. These measurements were collected after implementation.
+
+User-run validation: run `cargo test benchmark_sanitized -- --ignored --nocapture` and `.\target\validation\release\league-ready-hotkeys.exe --check-lcu-cache` while ClientUx is running. Launch the candidate, observe a real ready check, then close and reopen League Client. Verify recovery and that hooks disappear on disconnect. Do not send an action unless explicitly intended.
+
 ## LRH-024 — Audit dependency and release footprint using measurements
 
-Priority: COULD. Status: Planned. Dependencies: LRH-014. RICE: 1 × 0.5 × 1.0 / 0.5 = 1.0.
+Priority: COULD. Status: Complete. Dependencies: LRH-014. RICE: 1 × 0.5 × 1.0 / 0.5 = 1.0.
 
 Measure crate contribution, cold start, private working set, and binary size. Remove only proven-unused direct dependencies and Windows feature groups; consolidate TLS implementations only if measurements show a material benefit without weakening LCU compatibility.
 
@@ -186,6 +210,16 @@ Acceptance:
 - No framework or transport rewrite is introduced solely for binary size.
 
 Validation: record release executable size, cold-start trace, idle private working set, and crate contribution before/after each isolated change; retain only improvements with material evidence.
+
+Audit evidence: the release executable measured 11,353,088 bytes versus 11,244,544 bytes for the prior build. The candidate's sampled idle private working set was 4,214,784 bytes. An MSVC linker map provided approximate code contributions, including 381,248 bytes for i_slint_core and 364,000 bytes for reqwest. The dependency graph showed tracing and tokio-native-tls also used transitively. No dependency changes were retained. The release build, LCU cache/TLS diagnostic, and contract tests passed. The user confirmed the cold-start trace was good; numerical trace results were not supplied.
+
+An isolated copy under `target\salem-footprint-audit` also tested removing the direct tracing dependency, then the direct tokio-native-tls dependency. Baseline and both variants each produced an 11,353,088-byte release executable. The final variant passed the live LCU cache/TLS and stalled-worker diagnostics. The tracked manifest remains unchanged.
+
+The user ran the current release notification diagnostic. It passed update, Accept, close, reopen, Decline, and close, with exactly one action of each type and clean child shutdown. WPR saved `target\lrh024-cold-start.etl` but reported 150 dropped events and requested a new recording. No startup duration or new idle working-set value was supplied with this run.
+
+The user explicitly approved completion with that trace limitation after it was disclosed. Salem recorded verification. A clean cold-start duration remains unmeasured in the recorded evidence.
+
+User-run validation: build and launch the release candidate as described above. For a cold-start trace, check `wpr -status` in an elevated terminal and proceed only if no recording is active. Run `wpr -start GeneralProfile -filemode`, launch the candidate, wait for idle, then run `wpr -stop target\lrh024-cold-start.etl`. Inspect startup in WPA and sample idle private working set with `Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | Where-Object Name -Like 'league-ready-hotkeys*' | Select-Object IDProcess,WorkingSetPrivate`. Keep the trace local. Run `--check-slint-notification` on the release executable to inspect rendering and `--check-lcu-cache` while ClientUx is running.
 
 ## Phase risks and decisions
 
