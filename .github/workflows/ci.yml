@@ -3,40 +3,58 @@ name: CI
 on:
   push:
     branches: [main, master]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: stable-x86_64-pc-windows-msvc
-          components: rustfmt, clippy
-      - name: Format
-        run: cargo fmt --check
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Test
-        run: cargo test --all-targets
-      - name: Build release
-        run: cargo build --release
-      - name: Prepare artifacts
+          persist-credentials: false
+      - name: Validate and package Windows x64
         shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/release/league-ready-hotkeys.exe dist/league-ready-hotkeys.exe
-          Copy-Item assets/tray-icon.ico dist/tray-icon.ico
-          Get-FileHash dist/league-ready-hotkeys.exe -Algorithm SHA256 | Format-List
-      - name: Upload executable
-        uses: actions/upload-artifact@v4
+        run: ./scripts/validate-release.ps1
+      - name: Test release safeguards
+        shell: pwsh
+        run: ./scripts/test-release.ps1
+      - uses: actions/upload-artifact@v4
         with:
-          name: league-ready-hotkeys-windows-x64-exe
-          path: dist/league-ready-hotkeys.exe
-      - name: Upload portable bundle
-        uses: actions/upload-artifact@v4
+          name: league-ready-hotkeys-windows-x64
+          if-no-files-found: error
+          path: |
+            target/dist/league-ready-hotkeys.exe
+            target/dist/league-ready-hotkeys-windows-x64.zip
+            target/dist/SHA256SUMS.txt
+
+  release:
+    needs: windows
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: release-${{ github.ref }}
+    steps:
+      - uses: actions/download-artifact@v4
         with:
-          name: league-ready-hotkeys-windows-x64-portable
+          name: league-ready-hotkeys-windows-x64
           path: dist
+      - name: Publish verified assets for the existing version tag
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tr -d '\r' < SHA256SUMS.txt > checksums
+          sha256sum --check --strict checksums
+          test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          gh release create "$TAG" --verify-tag --generate-notes --title "$TAG" \
+            league-ready-hotkeys.exe league-ready-hotkeys-windows-x64.zip SHA256SUMS.txt

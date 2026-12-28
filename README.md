@@ -42,8 +42,42 @@ Low-level keyboard and mouse input hooks can be validated with `--check-input-ho
 
 Launching the executable without arguments now starts the background utility. It discovers League every two seconds, polls the ready-check state, and registers F1/F2 only while an unanswered ready check is active. Use the tray menu to exit.
 
-## Release validation
+## Windows x64 builds and releases
 
-From PowerShell, run `.scripts\validate-release.ps1`. It runs formatting, Clippy, all tests, and the optimized release build, then prints the portable executable size and SHA-256 checksum. Copy `target\release\league-ready-hotkeys.exe` together with that checksum; no installer or registry export is required.
+Download the portable ZIP and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/mrhaubrich/league-ready-hotkeys/releases). Keep the extracted `assets\tray-icon.ico` beside the executable in its assets folder. The separate EXE is for updating an existing installation that already has this file.
 
-GitHub Actions builds the Windows x64 release on every push and pull request. The workflow publishes an executable artifact and a portable bundle containing the executable and tray icon asset. Until the tray icon is embedded as a Windows resource, use the portable bundle for a complete installation.
+In PowerShell 7, from the download directory, verify the ZIP before extracting it to a new directory.
+
+```powershell
+$zip = 'league-ready-hotkeys-windows-x64.zip'
+$hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash
+if ("$hash  $zip" -notin (Get-Content SHA256SUMS.txt)) { throw 'Checksum mismatch' }
+Expand-Archive -LiteralPath $zip -DestinationPath .\league-ready-hotkeys
+.\league-ready-hotkeys\league-ready-hotkeys.exe --check-tray
+```
+
+Right-click the icon and choose Exit within 30 seconds. Confirm the icon disappears. Launch the extracted EXE without arguments for normal background use.
+
+### Build locally
+
+Install Rust via rustup and the x64 Visual Studio C++ build tools. Use the native x64 MSVC host with PowerShell 7. Exit any running copy from the build directory first.
+
+```powershell
+.\scripts\validate-release.ps1
+.\scripts\test-release.ps1
+```
+
+The first command checks formatting, runs locked Clippy and tests, builds the optimized executable, checks the PE architecture, and verifies the extracted bundle. The second checks the hashes, starts an offline diagnostic outside the checkout, and tests failure handling. Outputs are under `target/dist` or the configured Cargo target directory's `dist` folder.
+
+### Publish a version
+
+Pull requests and pushes to main or master produce a downloadable Actions artifact named `league-ready-hotkeys-windows-x64`. Download and unpack the artifact to get the EXE, portable ZIP and SHA-256 list. These runs cannot publish releases.
+
+Pushing a stable version tag such as `v1.2.3` runs the same Windows checks. Only after they pass, a separate job verifies both hashes and the tagged commit and publishes a GitHub Release with generated notes and all three files. Visibility follows repository access. Use a new version for each release. Prerelease tags are excluded. An existing release is never overwritten. Inspect any failed upload for a partial draft before retrying.
+
+To publish, replace the example version with the intended unused version and run these commands at the reviewed commit.
+
+```powershell
+git tag -a v1.2.3 -m "Release v1.2.3"
+git push origin refs/tags/v1.2.3
+```
