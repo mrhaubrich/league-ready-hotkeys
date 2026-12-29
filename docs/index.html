@@ -1,19 +1,64 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Accept or decline a League of Legends ready check with a Windows keyboard or mouse shortcut.">
 <title>League Ready Hotkeys for Windows</title>
 <style>
-body{background:#101921;color:#ebf2f4;font:1.15rem/1.6 system-ui;margin:12vh auto;padding:0 6%;max-width:38rem}
-h1{font-size:clamp(2rem,6vw,3.4rem);line-height:1.1}a,strong{color:#77e2ce}kbd{border:1px solid #789;padding:.2em .6em;border-radius:.3em}footer{margin-top:4rem;font-size:.85rem;color:#adbec9}
+:root{color-scheme:dark;--mint:#75e4ce;--edge:#273d4b}
+*{box-sizing:border-box}
+body{margin:0;background:#08121c;color:#f2f6f9;font:17px/1.6 system-ui,sans-serif}
+main,nav,footer{width:min(1140px,90%);margin:auto}
+nav,section,header,footer{border-bottom:1px solid var(--edge)}
+nav,.actions,.bindings{display:flex;align-items:center;gap:1.3rem;flex-wrap:wrap}
+nav{padding:22px 0;font-size:.93rem}nav b{margin-right:auto}
+a{color:var(--mint);text-underline-offset:4px}
+a:hover{color:white}a:focus-visible{outline:3px solid #efbc70;outline-offset:5px}
+header,section{display:grid;grid-template-columns:1fr 1.22fr;gap:5%;align-items:center;padding:clamp(36px,6vw,88px) 0}
+h1,h2{letter-spacing:-.045em;line-height:1.05;text-wrap:balance;margin:.35em 0}
+h1{font-size:clamp(2.6rem,5vw,4.6rem)}h2{font-size:clamp(2rem,3vw,3rem)}
+p,li,figcaption,footer{color:#b5c7d5}strong{color:white}
+small{font:bold .8rem ui-monospace,monospace;letter-spacing:.09em;color:#efbc70}
+.bindings{margin:1.8rem 0;gap:2rem}kbd{display:inline-block;padding:.35rem .85rem;border:1px solid #5a798e;border-bottom-width:4px;border-radius:8px;background:#152b3d;color:white;font:bold 1.1rem monospace;margin-right:.4rem}
+.primary{display:inline-block;color:#071320;background:var(--mint);padding:.75em 1.2em;border-radius:8px;text-decoration:none;font-weight:700}.primary:hover{background:white;color:#071320}
+figure{margin:0;min-width:0}img{width:100%;display:block;border-radius:12px;border:1px solid #365367;box-shadow:0 18px 42px #0005}
+figcaption{font-size:.86rem;margin-top:12px}li{padding:6px 0 6px 8px}li::marker{color:var(--mint);font-weight:bold}
+code{overflow-wrap:anywhere;color:#e8edff;font-size:.94em}
+footer{padding:32px 0;font-size:.82rem;border:0}
+@media(max-width:800px){header,section{grid-template-columns:1fr;gap:24px}nav b{width:100%}nav{gap:12px}ol{padding-left:1.25rem}}
 </style>
+</head>
+<body>
+<nav aria-label="Project"><b>League Ready Hotkeys</b><a href="#install">Install</a><a href="#profiles">Profiles</a><a href="https://github.com/mrhaubrich/league-ready-hotkeys">Source code</a></nav>
 <main>
-<strong>Windows tray utility</strong>
-<h1>League Ready Hotkeys</h1>
-<p>Respond to a League of Legends ready check from your keyboard or mouse. The utility shows a notification and waits for your input.</p>
-<p><kbd>F1</kbd> Accept &nbsp; <kbd>F2</kbd> Decline</p>
-<p>Customize the shortcuts in Settings. They work only during an active ready check. The utility connects to your local League client and never accepts a match automatically.</p>
-<p><a href="https://github.com/mrhaubrich/league-ready-hotkeys/releases">Windows releases</a> &nbsp; <a href="https://github.com/mrhaubrich/league-ready-hotkeys">Source and documentation</a></p>
+<header>
+<div><small>WINDOWS · x64</small>
+<h1>Ready check?<br>Press a key.</h1>
+<p>Accept or decline a League of Legends ready check from your keyboard or mouse. The tray utility waits for your input and never accepts automatically.</p>
+<div class="bindings"><span><kbd>F1</kbd> Accept</span><span><kbd>F2</kbd> Decline</span></div>
+<div class="actions"><a class="primary" href="#install">Get started</a><a href="https://github.com/mrhaubrich/league-ready-hotkeys/releases">Windows releases</a></div></div>
+<figure><a href="settings.png"><img src="settings.png" alt="Settings showing global ready-check controls and five pick and ban slots for the Mid profile"></a><figcaption>Settings preview · Select the screenshot to view it at full size.</figcaption></figure>
+</header>
+<section id="install">
+<div><small>SETUP</small><h2>From ZIP to tray</h2>
+<p>Use a Windows x64 build. If a published release is unavailable, sign in to GitHub and download the Windows artifact from a <a href="https://github.com/mrhaubrich/league-ready-hotkeys/actions/workflows/ci.yml">successful CI run</a>. Extract the artifact to find the packaged ZIP.</p></div>
+<ol>
+<li>Get <code>league-ready-hotkeys-windows-x64.zip</code> from <a href="https://github.com/mrhaubrich/league-ready-hotkeys/releases">Releases</a> or the CI artifact.</li>
+<li>Extract the ZIP. Keep the <code>assets</code> folder beside <code>league-ready-hotkeys.exe</code> and run the executable.</li>
+<li>Open League. Right-click the tray icon and choose <strong>Configure hotkeys</strong>. Choose a shortcut, press the new key or mouse button, then select <strong>Save changes</strong>.</li>
+<li>When a ready check appears, press your Accept or Decline shortcut. Both shortcuts become inactive when the prompt ends.</li>
+</ol>
+</section>
+<section id="profiles">
+<div><small>SETTINGS PREVIEW</small><h2>A lineup for each role</h2>
+<p>Choose a profile and a pick or ban slot. Search by name or alias. With one result, press Enter to select it. Escape takes you back.</p>
+<p><strong>Live picks and bans are disabled.</strong> These choices only change your local settings. Accept and Decline stay the same across roles.</p>
+<p>The first catalog load needs a running League client. Cached names remain available offline. Use Reload to refresh the list and Export to back up your profiles.</p>
+<p>Check updates contacts GitHub only when you request it. Installation is manual.</p></div>
+<figure><a href="picker.png"><img loading="lazy" src="picker.png" alt="Champion picker with a search field and an alphabetical list of champions"></a><figcaption>The picker shows local portraits when available and initials offline.</figcaption></figure>
+</section>
 </main>
 <footer>League Ready Hotkeys is not endorsed by Riot Games and does not reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games and all associated properties are trademarks or registered trademarks of Riot Games, Inc.</footer>
+</body>
 </html>

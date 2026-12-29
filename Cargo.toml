@@ -14,17 +14,24 @@ futures-util = "0.3"
 base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
+semver = "1"
+tempfile = "3"
+image = { version = "0.25", default-features = false, features = ["png"] }
 windows = { version = "0.58", features = [
-  "Win32_Foundation", "Win32_System_Threading", "Win32_System_Registry",
+  "Win32_UI_Controls_Dialogs", "Win32_Foundation", "Win32_System_Threading", "Win32_System_Registry",
   "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_Security", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi"
 ] }
-slint = { version = "1.17", default-features = false, features = ["backend-winit", "renderer-femtovg", "std", "compat-1-2", "unstable-winit-030"] }
+slint = { version = "1.17", default-features = false, features = ["accessibility", "backend-winit", "renderer-femtovg", "std", "compat-1-2", "unstable-winit-030"] }
 tokio = { version = "1", default-features = false, features = ["rt", "time", "sync"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "native-tls"] }
 native-tls = "0.2"
 tokio-native-tls = "0.3"
 sysinfo = { version = "0.30", default-features = false }
+
+[target.'cfg(windows)'.dev-dependencies]
+# Deterministic snapshots do not depend on the desktop OpenGL back buffer.
+slint = { version = "1.17", default-features = false, features = ["renderer-software", "compat-1-2", "std"] }
 
 [profile.release]
 lto = "thin"

@@ -58,12 +58,19 @@ pub struct HotkeyPreferences {
     pub accept: ShortcutBinding,
     pub decline: ShortcutBinding,
     pub slots: [ChampionSlot; 5],
+    // Keep the active slots in the original location for V2 compatibility.
+    #[serde(default)]
+    pub active_role: usize,
+    #[serde(default)]
+    other_roles: std::collections::BTreeMap<usize, [ChampionSlot; 5]>,
 }
 impl HotkeyPreferences {
     pub fn from_ready(accept: ShortcutBinding, decline: ShortcutBinding) -> Self {
         Self {
             accept,
             decline,
+            active_role: 0,
+            other_roles: Default::default(),
             slots: std::array::from_fn(|i| {
                 let select = ShortcutBinding::parse(&format!("Ctrl+{}", i + 1)).unwrap();
                 ChampionSlot {
@@ -77,18 +84,54 @@ impl HotkeyPreferences {
             }),
         }
     }
+    pub const ROLES: [&'static str; 6] = ["Default", "Top", "Jungle", "Mid", "Bot", "Support"];
+
+    pub fn switch_role(&mut self, role: usize) {
+        if role == self.active_role || role >= Self::ROLES.len() {
+            return;
+        }
+        let next = self
+            .other_roles
+            .remove(&role)
+            .unwrap_or_else(|| Self::from_ready(self.accept.clone(), self.decline.clone()).slots);
+        self.other_roles
+            .insert(self.active_role, std::mem::replace(&mut self.slots, next));
+        self.active_role = role;
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.accept.overlaps(&self.decline) {
             return Err("Accept and Decline need different keys or mouse buttons.".into());
         }
-        for (i, slot) in self.slots.iter().enumerate() {
+        if self.active_role >= Self::ROLES.len() || self.other_roles.contains_key(&self.active_role)
+        {
+            return Err("Invalid active profile.".into());
+        }
+        Self::validate_slots(&self.slots)?;
+        for (role, slots) in &self.other_roles {
+            let name = Self::ROLES.get(*role).ok_or("Unknown role.")?;
+            Self::validate_slots(slots).map_err(|e| format!("{name} · {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn validate_slots(slots: &[ChampionSlot; 5]) -> Result<(), String> {
+        for (i, slot) in slots.iter().enumerate() {
+            for (name, id) in [(&slot.pick, slot.pick_id), (&slot.ban, slot.ban_id)] {
+                if name.len() > 128
+                    || name.chars().any(char::is_control)
+                    || id.is_some_and(|id| id <= 0 || name.trim().is_empty())
+                {
+                    return Err(format!("Invalid champion in slot {}", i + 1));
+                }
+            }
             if slot.select.overlaps(&slot.confirm) && !slot.select.same_chord(&slot.confirm) {
                 return Err(format!(
                     "Slot {} needs identical shortcuts or different keys.",
                     i + 1
                 ));
             }
-            for (j, other) in self.slots[..i].iter().enumerate() {
+            for (j, other) in slots[..i].iter().enumerate() {
                 if [&slot.select, &slot.confirm]
                     .iter()
                     .any(|key| key.overlaps(&other.select) || key.overlaps(&other.confirm))
@@ -197,7 +240,10 @@ impl ShortcutBinding {
             && input[1..]
                 .parse::<u8>()
                 .is_ok_and(|n| (1..=12).contains(&n))
-            || input.starts_with("MOUSE")
+            || matches!(
+                input.as_str(),
+                "MOUSE1" | "MOUSE2" | "MOUSE3" | "MOUSE4" | "MOUSE5"
+            )
             || input.len() == 1 && input.chars().next().unwrap().is_ascii_alphanumeric()
             || matches!(
                 input.as_str(),
@@ -388,6 +434,31 @@ mod tests {
         assert!(prefs.validate().is_ok());
     }
 
+    #[test]
+    fn roles_survive_restart_and_migrate_legacy_slots() {
+        let mut prefs = HotkeyPreferences::from_ready(
+            ShortcutBinding::parse("F3").unwrap(),
+            ShortcutBinding::parse("F4").unwrap(),
+        );
+        prefs.slots[0].pick = "Lux".into();
+        let mut legacy = serde_json::to_value(&prefs).unwrap();
+        for field in ["active_role", "other_roles"] {
+            legacy.as_object_mut().unwrap().remove(field);
+        }
+        let mut p: HotkeyPreferences = serde_json::from_value(legacy).unwrap();
+        p.switch_role(2);
+        assert_eq!(p.accept.canonical(), "F3");
+        assert!(p.slots[0].pick.is_empty());
+        p.slots[0].ban = "Olaf".into();
+        p.slots[0].confirm = ShortcutBinding::parse("F7").unwrap();
+        let mut restored: HotkeyPreferences =
+            serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        restored.switch_role(0);
+        assert_eq!(restored.slots, prefs.slots);
+        restored.switch_role(2);
+        assert_eq!(restored, p);
+        assert!(restored.validate().is_ok());
+    }
     #[test]
     fn defaults_are_f1_f2() {
         assert_eq!(

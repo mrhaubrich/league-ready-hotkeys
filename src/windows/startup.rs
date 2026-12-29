@@ -280,7 +280,7 @@ pub fn load_bindings() -> (ShortcutBinding, ShortcutBinding) {
     let prefs = load_preferences().unwrap_or_else(|_| defaults());
     (prefs.accept, prefs.decline)
 }
-fn defaults() -> HotkeyPreferences {
+pub(super) fn defaults() -> HotkeyPreferences {
     HotkeyPreferences::from_ready(
         ShortcutBinding::parse("F1").unwrap(),
         ShortcutBinding::parse("F2").unwrap(),

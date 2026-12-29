@@ -41,7 +41,7 @@ pub enum TransportError {
     Tls(String),
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, serde::Serialize, Debug)]
 pub struct Champion {
     pub id: i32,
     pub name: String,
@@ -55,6 +55,44 @@ fn parse_catalog(bytes: &[u8]) -> Option<Vec<Champion>> {
     let mut ids = std::collections::HashSet::new();
     rows.retain(|c| ids.insert(c.id));
     (!rows.is_empty()).then_some(rows)
+}
+
+/// Cache only display metadata. A failed refresh must not erase a good catalog.
+pub fn settings_catalog() -> (Vec<Champion>, bool) {
+    let path = std::env::var_os("LOCALAPPDATA").map(|root| {
+        std::path::PathBuf::from(root)
+            .join("LeagueReadyHotkeys")
+            .join("champions-v1.json")
+    });
+    catalog_or_cache(load_champion_catalog(), path.as_deref())
+}
+
+fn catalog_or_cache(
+    live: Option<Vec<Champion>>,
+    path: Option<&std::path::Path>,
+) -> (Vec<Champion>, bool) {
+    if let Some(rows) = live.filter(|rows| !rows.is_empty()) {
+        if let Some(path) = path {
+            let _ = store_catalog(path, &rows);
+        }
+        return (rows, false);
+    }
+    let cached = path.and_then(|path| {
+        if std::fs::metadata(path).ok()?.len() > 1024 * 1024 {
+            return None;
+        }
+        parse_catalog(&std::fs::read(path).ok()?)
+    });
+    (cached.unwrap_or_default(), true)
+}
+
+fn store_catalog(path: &std::path::Path, rows: &[Champion]) -> std::io::Result<()> {
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    std::fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut tmp, rows)?;
+    tmp.persist(path)?;
+    Ok(())
 }
 
 // Called only on a settings worker. Never query a live draft or account inventory.
@@ -84,6 +122,37 @@ pub fn load_champion_catalog() -> Option<Vec<Champion>> {
     })
 }
 
+// Resolve the credentials once per picker session. Only numeric catalog IDs
+// may enter the asset path. Never follow asset URLs supplied by an import.
+pub fn portrait_worker(
+    requests: std::sync::mpsc::Receiver<i32>,
+    mut deliver: impl FnMut(i32, image::RgbaImage),
+) {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+    let mut client = None;
+    for id in requests {
+        if id <= 0 {
+            continue;
+        }
+        if client.is_none() {
+            client = super::discover_lockfile()
+                .ok()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|data| super::parse_lockfile(&data).ok())
+                .and_then(|c| LcuClient::new(&c).ok());
+        }
+        let Some(lcu) = client.as_ref() else { break };
+        if let Some(pixels) = runtime.block_on(lcu.portrait(id)) {
+            deliver(id, pixels);
+        }
+    }
+}
+
 pub struct LcuClient {
     client: Client,
     base_url: String,
@@ -107,6 +176,36 @@ impl LcuClient {
             base_url: credentials.base_url(),
             password: credentials.password.clone(),
         })
+    }
+
+    async fn portrait(&self, id: i32) -> Option<image::RgbaImage> {
+        let mut response = self
+            .client
+            .get(format!(
+                "{}/lol-game-data/assets/v1/champion-icons/{id}.png",
+                self.base_url
+            ))
+            .basic_auth("riot", Some(&self.password))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if bytes.len() + chunk.len() > 1024 * 1024 {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let mut reader =
+            image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(512);
+        limits.max_image_height = Some(512);
+        reader.limits(limits);
+        Some(reader.decode().ok()?.to_rgba8())
     }
 
     pub async fn ready_check(&self) -> Result<Option<ReadyCheck>, TransportError> {
@@ -227,6 +326,26 @@ impl LcuClient {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn offline_catalog_survives_a_failed_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        let load = |live| catalog_or_cache(live, Some(&path));
+        assert!(load(None).0.is_empty());
+        for id in [1, 2] {
+            let rows = vec![Champion {
+                id,
+                name: "Example".into(),
+                alias: "Example".into(),
+            }];
+            assert!(!load(Some(rows)).1);
+            let (cached, offline) = load(None);
+            assert!(offline);
+            assert_eq!(cached[0].id, id);
+        }
+        std::fs::write(path.clone(), "bad json").unwrap();
+        assert!(load(None).0.is_empty());
+    }
+    #[test]
     fn catalog_filters_placeholder_and_variants() {
         let rows=super::parse_catalog(br#"[{"id":-1,"name":"None","alias":"None"},{"id":60001,"name":"Annie","alias":"Jade_Annie"},{"id":2,"name":"Olaf","alias":"Olaf"},{"id":1,"name":"Annie","alias":"Annie"}]"#).unwrap();
         assert_eq!(rows.iter().map(|c| c.id).collect::<Vec<_>>(), [1, 2]);
@@ -239,6 +358,16 @@ mod tests {
         let rows = super::load_champion_catalog().expect("LCU catalog unavailable");
         assert!(rows.iter().any(|c| c.id == 1));
         println!("Loaded {} champions", rows.len());
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(1).unwrap();
+        drop(tx);
+        let mut seen = false;
+        portrait_worker(rx, |id, img| {
+            assert_eq!(id, 1);
+            assert!(img.width() > 0);
+            seen = true;
+        });
+        assert!(seen, "Expected an LCU champion portrait");
     }
 
     use super::*;
