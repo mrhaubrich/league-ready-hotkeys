@@ -41,6 +41,49 @@ pub enum TransportError {
     Tls(String),
 }
 
+#[derive(Deserialize, Debug)]
+pub struct Champion {
+    pub id: i32,
+    pub name: String,
+    pub alias: String,
+}
+
+fn parse_catalog(bytes: &[u8]) -> Option<Vec<Champion>> {
+    let mut rows: Vec<Champion> = serde_json::from_slice(bytes).ok()?;
+    rows.retain(|c| c.id > 0 && !c.name.trim().is_empty() && !c.alias.starts_with("Jade_"));
+    rows.sort_by_cached_key(|c| c.name.to_lowercase());
+    let mut ids = std::collections::HashSet::new();
+    rows.retain(|c| ids.insert(c.id));
+    (!rows.is_empty()).then_some(rows)
+}
+
+// Called only on a settings worker. Never query a live draft or account inventory.
+pub fn load_champion_catalog() -> Option<Vec<Champion>> {
+    let path = super::discover_lockfile().ok()?;
+    let credentials = super::parse_lockfile(&std::fs::read_to_string(path).ok()?).ok()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    runtime.block_on(async {
+        let client = LcuClient::new(&credentials).ok()?;
+        let response = client
+            .client
+            .get(format!(
+                "{}/lol-game-data/assets/v1/champion-summary.json",
+                client.base_url
+            ))
+            .basic_auth("riot", Some(&client.password))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        parse_catalog(&response.bytes().await.ok()?)
+    })
+}
+
 pub struct LcuClient {
     client: Client,
     base_url: String,
@@ -53,6 +96,8 @@ impl LcuClient {
         // from a parsed lockfile and always targets literal loopback.
         let client = Client::builder()
             .danger_accept_invalid_certs(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(LCU_CONNECT_TIMEOUT)
             .read_timeout(LCU_REQUEST_TIMEOUT)
             .timeout(LCU_REQUEST_TIMEOUT)
@@ -181,6 +226,21 @@ impl LcuClient {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn catalog_filters_placeholder_and_variants() {
+        let rows=super::parse_catalog(br#"[{"id":-1,"name":"None","alias":"None"},{"id":60001,"name":"Annie","alias":"Jade_Annie"},{"id":2,"name":"Olaf","alias":"Olaf"},{"id":1,"name":"Annie","alias":"Annie"}]"#).unwrap();
+        assert_eq!(rows.iter().map(|c| c.id).collect::<Vec<_>>(), [1, 2]);
+        assert!(super::parse_catalog(b"[]").is_none());
+        assert!(super::parse_catalog(b"invalid").is_none());
+    }
+    #[test]
+    #[ignore = "requires running League client"]
+    fn local_champion_catalog() {
+        let rows = super::load_champion_catalog().expect("LCU catalog unavailable");
+        assert!(rows.iter().any(|c| c.id == 1));
+        println!("Loaded {} champions", rows.len());
+    }
+
     use super::*;
 
     #[test]

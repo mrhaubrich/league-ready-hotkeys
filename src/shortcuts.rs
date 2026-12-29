@@ -17,7 +17,8 @@ pub enum ShortcutKey {
     F12,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct ShortcutBinding {
     pub modifiers: Vec<String>,
     pub input: String,
@@ -27,6 +28,95 @@ pub struct ShortcutBinding {
 pub struct ShortcutBindings {
     pub accept: ShortcutBinding,
     pub decline: ShortcutBinding,
+}
+
+impl TryFrom<String> for ShortcutBinding {
+    type Error = ShortcutError;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+impl From<ShortcutBinding> for String {
+    fn from(key: ShortcutBinding) -> String {
+        key.canonical()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChampionSlot {
+    #[serde(default)]
+    pub pick_id: Option<i32>,
+    #[serde(default)]
+    pub ban_id: Option<i32>,
+    pub pick: String,
+    pub ban: String,
+    pub select: ShortcutBinding,
+    pub confirm: ShortcutBinding,
+}
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HotkeyPreferences {
+    pub accept: ShortcutBinding,
+    pub decline: ShortcutBinding,
+    pub slots: [ChampionSlot; 5],
+}
+impl HotkeyPreferences {
+    pub fn from_ready(accept: ShortcutBinding, decline: ShortcutBinding) -> Self {
+        Self {
+            accept,
+            decline,
+            slots: std::array::from_fn(|i| {
+                let select = ShortcutBinding::parse(&format!("Ctrl+{}", i + 1)).unwrap();
+                ChampionSlot {
+                    pick_id: None,
+                    ban_id: None,
+                    pick: String::new(),
+                    ban: String::new(),
+                    confirm: select.clone(),
+                    select,
+                }
+            }),
+        }
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if self.accept.overlaps(&self.decline) {
+            return Err("Accept and Decline need different keys or mouse buttons.".into());
+        }
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.select.overlaps(&slot.confirm) && !slot.select.same_chord(&slot.confirm) {
+                return Err(format!(
+                    "Slot {} needs identical shortcuts or different keys.",
+                    i + 1
+                ));
+            }
+            for (j, other) in self.slots[..i].iter().enumerate() {
+                if [&slot.select, &slot.confirm]
+                    .iter()
+                    .any(|key| key.overlaps(&other.select) || key.overlaps(&other.confirm))
+                {
+                    return Err(format!(
+                        "Slots {} and {} overlap. Choose different keys.",
+                        j + 1,
+                        i + 1
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+impl ShortcutBinding {
+    // The matcher accepts extra modifiers and ignores them on mouse inputs.
+    // Thus Ctrl+1 and Ctrl+Shift+1 both match the latter chord.
+    fn overlaps(&self, other: &Self) -> bool {
+        self.input == other.input
+            || matches!((binding_virtual_key(&self.input), binding_virtual_key(&other.input)), (Some(a),Some(b)) if a==b)
+    }
+
+    fn same_chord(&self, other: &Self) -> bool {
+        self.overlaps(other)
+            && self.modifiers.len() == other.modifiers.len()
+            && self.modifiers.iter().all(|m| other.modifiers.contains(m))
+    }
 }
 
 impl ShortcutBindings {
@@ -281,6 +371,23 @@ pub enum ShortcutError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preferences_reject_overlapping_modifier_chords() {
+        let key = |s| ShortcutBinding::parse(s).unwrap();
+        let mut prefs = HotkeyPreferences::from_ready(key("Ctrl+F1"), key("Ctrl+Shift+F1"));
+        assert!(prefs.validate().is_err());
+        prefs.decline = key("Shift+F1");
+        assert!(prefs.validate().is_err());
+        prefs.decline = key("Shift+F2");
+        assert!(prefs.validate().is_ok());
+        prefs.slots[1].confirm = key("Ctrl+Shift+1");
+        assert!(prefs.validate().is_err());
+        prefs.slots[1].confirm = key("Ctrl+Shift+2");
+        assert!(prefs.validate().is_err());
+        prefs.slots[1].confirm = key("Ctrl+F1");
+        assert!(prefs.validate().is_ok());
+    }
+
     #[test]
     fn defaults_are_f1_f2() {
         assert_eq!(
